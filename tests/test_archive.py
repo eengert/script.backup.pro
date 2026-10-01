@@ -679,6 +679,57 @@ class HashTests(unittest.TestCase):
             with self.assertRaises(ArchiveValidationError):
                 verify_zip_archive(changed)
 
+class MismatchDiagnosticTests(unittest.TestCase):
+    def _zip(self, directory, payload):
+        path = os.path.join(directory, 'backup.zip')
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(
+                'Backup/backup-pro.manifest.json', json.dumps(manifest()))
+            archive.writestr(
+                'Backup/addon_data/Example/Settings.xml', payload)
+        return path
+
+    def test_size_mismatch_reports_path_and_both_sizes(self):
+        document = manifest([{
+            'path': 'Example/Settings.xml', 'size': 3,
+            'sha256': hashlib.sha256(b'abc').hexdigest()}])
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'backup.zip')
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(
+                    'Backup/backup-pro.manifest.json', json.dumps(document))
+                archive.writestr(
+                    'Backup/addon_data/Example/Settings.xml', b'abcdef')
+            with self.assertRaises(ArchiveValidationError) as caught:
+                verify_zip_archive(path)
+        message = str(caught.exception)
+        self.assertIn('Backup/addon_data/Example/Settings.xml', message)
+        self.assertIn('expected 3 bytes', message)
+        self.assertIn('archive has 6 bytes', message)
+
+    def test_checksum_mismatch_reports_size_and_hash_prefixes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._zip(directory, b'xyz')
+            with self.assertRaises(ArchiveValidationError) as caught:
+                verify_zip_archive(path)
+        message = str(caught.exception)
+        self.assertIn('checksum mismatch', message)
+        self.assertIn('3 bytes', message)
+        self.assertIn(hashlib.sha256(b'abc').hexdigest()[:8], message)
+        self.assertIn(hashlib.sha256(b'xyz').hexdigest()[:8], message)
+        self.assertNotIn(hashlib.sha256(b'abc').hexdigest(), message)
+
+    def test_folder_mismatch_messages_include_sizes(self):
+        document = manifest()
+        with self.assertRaises(ArchiveValidationError) as caught:
+            verify_manifest_files(
+                document, lambda _path: (hashlib.sha256(b'a').hexdigest(), 1))
+        self.assertIn('expected 3 bytes, read 1 bytes', str(caught.exception))
+        with self.assertRaises(ArchiveValidationError) as caught:
+            verify_manifest_files(
+                document, lambda _path: (hashlib.sha256(b'xyz').hexdigest(), 3))
+        self.assertIn('checksum mismatch', str(caught.exception))
+
 
 if __name__ == '__main__':
     unittest.main()

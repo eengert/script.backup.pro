@@ -188,6 +188,7 @@ def validate_archive_layout(entries, manifest):
     expected = {
         (root + '/' + MANIFEST_NAME).casefold(): None,
     }
+    display = {}
     optional = {(root + '/.nomedia').casefold(): 0}
     for group in validated_manifest['directories']:
         for item in group['files']:
@@ -197,6 +198,7 @@ def validate_archive_layout(entries, manifest):
                 raise ArchiveValidationError(
                     'manifest collides with reserved archive path: ' + path)
             expected[key] = item['size']
+            display[key] = path
 
     actual = {}
     for member in member_summary['members']:
@@ -217,7 +219,9 @@ def validate_archive_layout(entries, manifest):
     for path, expected_size in expected.items():
         if expected_size is not None and actual[path] != expected_size:
             raise ArchiveValidationError(
-                'archive member size does not match manifest: ' + path)
+                'archive member size does not match manifest: %s '
+                '(expected %d bytes, archive has %d bytes)' % (
+                    display.get(path, path), expected_size, actual[path]))
     for path, expected_size in optional.items():
         if path in actual and actual[path] != expected_size:
             raise ArchiveValidationError(
@@ -257,10 +261,14 @@ def verify_archive_payload(entries, manifest, open_member, check_cancel=None):
                         archive_path, error))
             if size != item['size']:
                 raise ArchiveValidationError(
-                    'archive payload size mismatch: ' + archive_path)
+                    'archive payload size mismatch: %s (expected %d bytes, '
+                    'read %d bytes)' % (archive_path, item['size'], size))
             if checksum != item['sha256']:
                 raise ArchiveValidationError(
-                    'archive payload checksum mismatch: ' + archive_path)
+                    'archive payload checksum mismatch: %s (%d bytes; '
+                    'expected sha256 %s..., read %s...)' % (
+                        archive_path, size, item['sha256'][:8],
+                        checksum[:8]))
     return layout
 
 
@@ -281,10 +289,13 @@ def verify_manifest_files(manifest, hash_file, check_cancel=None):
                     'unable to read backup file %s: %s' % (path, error))
             if size != item['size']:
                 raise ArchiveValidationError(
-                    'backup file size mismatch: ' + path)
+                    'backup file size mismatch: %s (expected %d bytes, '
+                    'read %d bytes)' % (path, item['size'], size))
             if checksum != item['sha256']:
                 raise ArchiveValidationError(
-                    'backup file checksum mismatch: ' + path)
+                    'backup file checksum mismatch: %s (%d bytes; expected '
+                    'sha256 %s..., read %s...)' % (
+                        path, size, item['sha256'][:8], checksum[:8]))
             verified_files += 1
             verified_bytes += size
     return {
