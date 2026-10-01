@@ -353,7 +353,9 @@ def build_manifest(groups, hash_file, metadata=None, check_cancel=None):
             if check_cancel and check_cancel():
                 raise ArchiveValidationError('manifest creation cancelled')
             path = normalize_member_path(relative_path(item['file'], root))
-            checksum, size = hash_file(item['file'])
+            # A staged immutable snapshot (read_path) is the only source the
+            # manifest describes; the logical path stays the original.
+            checksum, size = hash_file(item.get('read_path', item['file']))
             files.append({
                 'path': path,
                 'size': int(size),

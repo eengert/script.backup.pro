@@ -349,3 +349,18 @@ first (small, standalone commit), then `sqlite_snapshot.py` + manifest
 read-path split + tests §9, fail closed, no verification changes, no
 publish." Gate it on the §10 logs if available; if the logs show an
 unchanging file, first task becomes a read-path investigation instead.
+
+## 12. Implementation status (2026-10-01, unreleased)
+
+Implemented per §8: `resources/lib/sqlite_snapshot.py` (header detection,
+`sqlite3` backup API snapshot, bounded retry, `SqliteStager`), wired in
+`backup._collectBackupFiles()` after case-collision collapse and before
+the manifest. Items gain `read_path` (staged file); `build_manifest()` and
+`_copyFiles()` read from it while the logical archive path is unchanged.
+Failure raises `SqliteSnapshotError` -> normal backup-failure path (no
+live-file fallback); cleanup in `backup()`'s `finally`. Policy: one
+read-only connection, `pages=-1` (single consistent read transaction),
+busy timeout 10 s per attempt, 3 attempts, 1 s apart, 120 s total budget,
+free-space check, `wal_checkpoint(TRUNCATE)` + `quick_check` on the staged
+copy (WAL header flag preserved; no sidecars left). Tests:
+`tests/test_sqlite_snapshot.py`. Needs live-device acceptance (§ report).

@@ -24,6 +24,7 @@ from resources.lib.archive import (
     verify_manifest_files,
     verify_zip_archive,
 )
+from resources.lib.sqlite_snapshot import SqliteSnapshotError, SqliteStager
 from resources.lib.tvos_settings_guard import MARKER_NAME
 from resources.lib.planning import (
     FilePlanner,
@@ -137,6 +138,7 @@ class XbmcBackup:
         self._active_artifact_compressed = False
         self._vfs_closed = True
         self._skin_stage_path = None
+        self._sqlite_stager = None
         self._skin_snapshot_metadata = None
         self._skin_managed_exclusions = []
         self._skin_monitor = xbmc.Monitor()
@@ -264,6 +266,7 @@ class XbmcBackup:
             return False
         finally:
             self._cleanupSkinStage()
+            self._cleanupSqliteStage()
             if not self._vfs_closed:
                 self._closeVFS()
 
@@ -317,7 +320,19 @@ class XbmcBackup:
             utils.log(utils.getString(30051))
             utils.log('File Selection Type: ' + str(
                 self._setting_int('backup_selection_type')))
-            allFiles = self._collectBackupFiles()
+            try:
+                allFiles = self._collectBackupFiles()
+            except SqliteSnapshotError as error:
+                utils.log('Backup failed during SQLite snapshot: %s' % error,
+                          xbmc.LOGWARNING)
+                self._failure_reason = str(error)
+                if isinstance(self.remote_vfs, ZipFileSystem):
+                    self._reportBackupFailure()
+                else:
+                    self._finalizeBackup(
+                        False, self.remote_vfs.root_path, compressed=False)
+                self._closeVFS()
+                return False
             if allFiles is None:
                 return False
 
@@ -1260,7 +1275,8 @@ class XbmcBackup:
                     else:
                         self.transferLeft = self.transferLeft - aFile['size']
                         wroteFile = self._copyFile(
-                            source, dest, aFile['file'], dest_file)
+                            source, dest,
+                            aFile.get('read_path', aFile['file']), dest_file)
 
                     # record every failure, not just the first, so a
                     # failed backup can report exactly what went wrong
@@ -1381,10 +1397,36 @@ class XbmcBackup:
                         exclusion['kept_path'],
                         exclusion['kept_archive_path']))
 
+        self._stageSqliteDatabases(allFiles)
+
         self.backup_plan = summarize_file_groups(allFiles)
         utils.log('Backup plan: %s' % json.dumps(
             self.backup_plan, sort_keys=True))
         return allFiles
+
+    def _stageSqliteDatabases(self, allFiles):
+        """Snapshot live SQLite databases before the manifest is built.
+
+        Fail closed: a detected database that cannot be snapshotted raises
+        SqliteSnapshotError; the live file is never archived byte-for-byte.
+        """
+        self._cleanupSqliteStage()
+        stager = SqliteStager(
+            os.path.abspath(xbmcvfs.translatePath(utils.data_dir())),
+            log=lambda message: utils.log(message),
+            check_cancel=lambda: bool(
+                self.progressBar and self.progressBar.checkCancel()))
+        self._sqlite_stager = stager
+        count, delta_kib = stager.stage(allFiles)
+        if count:
+            self.transferSize = max(1.0, self.transferSize + delta_kib)
+            utils.log('SQLite databases staged: %d' % count)
+
+    def _cleanupSqliteStage(self):
+        stager = getattr(self, '_sqlite_stager', None)
+        self._sqlite_stager = None
+        if stager is not None:
+            stager.cleanup()
 
     def _allowBackupSelection(self, action):
         """Fail closed when tvOS settings become unsafe before selection."""
