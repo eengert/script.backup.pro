@@ -269,7 +269,13 @@ class SqliteStager:
             if self.check_cancel is not None and self.check_cancel():
                 raise SqliteSnapshotError('SQLite snapshot cancelled')
             staged = os.path.join(self.stage_root, '%d.sqlite' % index)
-            self.log('SQLite snapshot starting: %s' % logical)
+            try:
+                source_wal = os.path.getsize(item['file'] + '-wal')
+            except OSError:
+                source_wal = 0
+            self.log('SQLite snapshot starting: %s (source %d bytes, '
+                     'wal %d bytes)' % (
+                         logical, int(item['size'] * 1024), source_wal))
             began = self.clock()
             try:
                 size = snapshot_database(

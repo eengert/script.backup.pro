@@ -772,6 +772,12 @@ class BackupIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(expected, instance.transferSize)
             instance._cleanupSqliteStage()
 
+    def test_staging_is_released_before_verification_and_upload(self):
+        source = inspect.getsource(XbmcBackup._runBackup)
+        cleanup = source.index('self._cleanupSqliteStage()')
+        self.assertLess(cleanup, source.index('verify_zip_archive('))
+        self.assertLess(cleanup, source.index('self._verifyCompressedUpload('))
+
     def test_scheduled_and_manual_share_one_pipeline(self):
         # Both entry points call XbmcBackup.backup(); the snapshot stage is
         # inside the single _collectBackupFiles -> _runBackup path, with

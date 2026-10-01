@@ -326,6 +326,7 @@ class XbmcBackup:
                 utils.log('Backup failed during SQLite snapshot: %s' % error,
                           xbmc.LOGWARNING)
                 self._failure_reason = str(error)
+                self._cleanupSqliteStage()
                 if isinstance(self.remote_vfs, ZipFileSystem):
                     self._reportBackupFailure()
                 else:
@@ -398,6 +399,10 @@ class XbmcBackup:
                         safety_cancelled = True
                         break
                     utils.log(utils.getString(30092))
+
+            # Every staged SQLite snapshot has been copied (or the copy
+            # failed); release the staging space before verification/upload.
+            self._cleanupSqliteStage()
 
             # reset remote and xbmc vfs
             self.xbmc_vfs.set_root("special://home/")
