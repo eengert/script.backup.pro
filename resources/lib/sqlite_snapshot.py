@@ -26,8 +26,13 @@ MIN_SQLITE_BYTES = 512
 BUSY_TIMEOUT_SECONDS = 10.0
 MAX_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 1.0
-TOTAL_BUDGET_SECONDS = 120.0
+# Cumulative time the stage may spend *waiting* (failed attempts and retry
+# delays) across all databases. Healthy copy time is never counted, so many
+# large, valid databases cannot exhaust it.
+TOTAL_WAIT_BUDGET_SECONDS = 120.0
 FREE_SPACE_MARGIN_BYTES = 16 * 1024 * 1024
+_SQLITE_BUSY = 5
+_SQLITE_LOCKED = 6
 
 
 class SqliteSnapshotError(Exception):
@@ -74,12 +79,13 @@ def _snapshot_once(sqlite3, source, destination, busy_timeout, clock,
     """One bounded attempt; raises sqlite3.Error/SqliteSnapshotError."""
     deadline = clock() + busy_timeout
 
-    def progress(_status, _remaining, _total):
+    def progress(status, _remaining, _total):
         # Called after every backup step, including BUSY/LOCKED ones that
-        # the C loop would otherwise retry forever.
+        # the C loop would otherwise retry forever. Only those two statuses
+        # are waiting; a long but healthy copy (OK/DONE) is never a timeout.
         if check_cancel is not None and check_cancel():
             raise SqliteSnapshotError('snapshot cancelled')
-        if clock() > deadline:
+        if status in (_SQLITE_BUSY, _SQLITE_LOCKED) and clock() > deadline:
             raise SqliteSnapshotError('database stayed busy or locked')
 
     source_connection = sqlite3.connect(
@@ -114,16 +120,19 @@ def _snapshot_once(sqlite3, source, destination, busy_timeout, clock,
 def snapshot_database(source, destination, busy_timeout=BUSY_TIMEOUT_SECONDS,
                       attempts=MAX_ATTEMPTS, retry_delay=RETRY_DELAY_SECONDS,
                       clock=time.monotonic, sleep=time.sleep,
-                      check_cancel=None, log=None):
+                      check_cancel=None, log=None, on_wait=None):
     """Copy a live SQLite database to ``destination`` consistently.
 
     Returns the staged size in bytes. Raises SqliteSnapshotError once the
     bounded retries are exhausted; the partial destination is removed.
+    ``on_wait(seconds)`` is told how long each failed attempt plus retry
+    delay waited; it may raise SqliteSnapshotError to stop retrying.
     """
     sqlite3 = _load_sqlite3()
     last = None
     for attempt in range(1, attempts + 1):
         _remove_quietly(destination)
+        attempt_started = clock()
         try:
             _snapshot_once(
                 sqlite3, source, destination, busy_timeout, clock,
@@ -144,31 +153,43 @@ def snapshot_database(source, destination, busy_timeout=BUSY_TIMEOUT_SECONDS,
                 attempt, attempts, last))
         if 'cancelled' in str(last):
             break
+        waited = clock() - attempt_started
         if attempt < attempts:
             sleep(retry_delay)
+            waited += retry_delay
+        if on_wait is not None:
+            on_wait(waited)
     raise last
 
 
 class SqliteStager:
     """Stage every SQLite database found in a planned set of file groups."""
 
-    def __init__(self, stage_parent, log=None, check_cancel=None,
+    def __init__(self, stage_parent, log=None, warn=None, check_cancel=None,
                  busy_timeout=BUSY_TIMEOUT_SECONDS, attempts=MAX_ATTEMPTS,
                  retry_delay=RETRY_DELAY_SECONDS,
-                 total_budget=TOTAL_BUDGET_SECONDS, clock=time.monotonic,
+                 total_wait_budget=TOTAL_WAIT_BUDGET_SECONDS, clock=time.monotonic,
                  sleep=time.sleep, free_space=None):
         self.stage_parent = os.path.abspath(stage_parent)
         self.log = log or (lambda message: None)
+        self.warn = warn or self.log
         self.check_cancel = check_cancel
         self.busy_timeout = busy_timeout
         self.attempts = attempts
         self.retry_delay = retry_delay
-        self.total_budget = total_budget
+        self.total_wait_budget = total_wait_budget
+        self.waited = 0.0
         self.clock = clock
         self.sleep = sleep
         self.free_space = free_space or (
             lambda path: shutil.disk_usage(path).free)
         self.stage_root = None
+
+    def _record_wait(self, seconds):
+        self.waited += seconds
+        if self.waited > self.total_wait_budget:
+            raise SqliteSnapshotError(
+                'SQLite snapshots waited too long on busy databases')
 
     def _logical(self, group, item):
         root = group.get('plan_root', group['source'])
@@ -200,7 +221,15 @@ class SqliteStager:
             self.log('SQLite database detected: %s' %
                      self._logical(group, item))
 
-        needed = int(sum(item['size'] for _g, item in candidates) * 1024)
+        # A staged copy folds the committed WAL into the main file, so it can
+        # be larger than the main file alone: budget main + WAL per database.
+        needed = 0
+        for _group, item in candidates:
+            needed += int(item['size'] * 1024)
+            try:
+                needed += os.path.getsize(item['file'] + '-wal')
+            except OSError:
+                pass
         os.makedirs(self.stage_parent, exist_ok=True)
         if self.free_space(self.stage_parent) < needed + FREE_SPACE_MARGIN_BYTES:
             raise SqliteSnapshotError(
@@ -210,14 +239,11 @@ class SqliteStager:
         self.stage_root = os.path.join(
             self.stage_parent, 'sqlite-staging-' + uuid.uuid4().hex)
         os.makedirs(self.stage_root)
-        started = self.clock()
         delta = 0.0
         for index, (group, item) in enumerate(candidates):
             logical = self._logical(group, item)
-            if self.clock() - started > self.total_budget:
-                raise SqliteSnapshotError(
-                    'SQLite snapshot stage exceeded its time budget before '
-                    + logical)
+            if self.check_cancel is not None and self.check_cancel():
+                raise SqliteSnapshotError('SQLite snapshot cancelled')
             staged = os.path.join(self.stage_root, '%d.sqlite' % index)
             self.log('SQLite snapshot starting: %s' % logical)
             began = self.clock()
@@ -226,9 +252,10 @@ class SqliteStager:
                     item['file'], staged, busy_timeout=self.busy_timeout,
                     attempts=self.attempts, retry_delay=self.retry_delay,
                     clock=self.clock, sleep=self.sleep,
-                    check_cancel=self.check_cancel, log=self.log)
+                    check_cancel=self.check_cancel, log=self.warn,
+                    on_wait=self._record_wait)
             except SqliteSnapshotError as error:
-                self.log('SQLite snapshot failed: %s: %s' % (logical, error))
+                self.warn('SQLite snapshot failed: %s: %s' % (logical, error))
                 raise SqliteSnapshotError(
                     'SQLite snapshot failed for %s: %s' % (logical, error))
             self.log('SQLite snapshot complete: %s (%d bytes staged, '

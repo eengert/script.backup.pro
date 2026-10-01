@@ -1413,7 +1413,9 @@ class XbmcBackup:
         self._cleanupSqliteStage()
         stager = SqliteStager(
             os.path.abspath(xbmcvfs.translatePath(utils.data_dir())),
-            log=lambda message: utils.log(message),
+            log=lambda message: utils.log(
+                message, getattr(xbmc, 'LOGINFO', xbmc.LOGDEBUG)),
+            warn=lambda message: utils.log(message, xbmc.LOGWARNING),
             check_cancel=lambda: bool(
                 self.progressBar and self.progressBar.checkCancel()))
         self._sqlite_stager = stager

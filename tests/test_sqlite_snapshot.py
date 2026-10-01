@@ -266,6 +266,16 @@ class SnapshotTests(unittest.TestCase):
         for suffix in ('', '-wal', '-shm', '-journal'):
             self.assertFalse(os.path.exists(self.dst + suffix))
 
+    def test_long_healthy_copy_is_not_mistaken_for_a_busy_timeout(self):
+        make_db(self.src, rows=200)
+        ticks = iter(range(0, 10 ** 6, 1000))  # each clock() read = +1000 s
+        waits = []
+        size = snapshot_database(
+            self.src, self.dst, busy_timeout=10, clock=lambda: next(ticks),
+            sleep=lambda _s: None, on_wait=waits.append)
+        self.assertEqual(os.path.getsize(self.dst), size)
+        self.assertEqual([], waits)  # succeeded first try, nothing waited
+
     def test_retry_succeeds_when_lock_clears(self):
         make_db(self.src, wal=False)
         real = snap._snapshot_once
@@ -423,12 +433,81 @@ class StagerTests(unittest.TestCase):
             stager.stage([plan_group(self.live)])
         self.assertEqual([], os.listdir(self.data))
 
-    def test_total_time_budget_is_bounded(self):
+    def test_copy_time_never_counts_against_the_wait_budget(self):
+        other = os.path.join(self.live, 'Other.db')
         make_db(self.db)
-        ticks = iter([0, 1000, 2000, 3000, 4000, 5000])
-        stager = self.stager(total_budget=10, clock=lambda: next(ticks))
+        make_db(other)
+        ticks = iter(range(0, 100000, 1000))  # every clock() read jumps 1000 s
+        stager = self.stager(
+            total_wait_budget=10, clock=lambda: next(ticks))
+        count, _delta = stager.stage([plan_group(self.live)])
+        self.assertEqual(2, count)  # slow healthy copies are never fatal
+        self.assertEqual(0.0, stager.waited)
+        stager.cleanup()
+
+    def test_waiting_on_busy_databases_is_bounded_across_the_stage(self):
+        make_db(self.db)
+        make_db(os.path.join(self.live, 'Other.db'))
+        real = snap._snapshot_once
+        calls = []
+
+        def slow_then_ok(*args):
+            calls.append(1)
+            if len(calls) % 2 == 1:
+                raise SqliteSnapshotError('database stayed busy or locked')
+            return real(*args)
+
+        stager = self.stager(
+            total_wait_budget=1.0, retry_delay=0.8, attempts=3,
+            sleep=lambda _s: None)
+        with mock.patch.object(snap, '_snapshot_once', slow_then_ok):
+            with self.assertRaises(SqliteSnapshotError) as caught:
+                stager.stage([plan_group(self.live)])
+        self.assertIn('waited too long', str(caught.exception))
+        stager.cleanup()
+        self.assertEqual([], os.listdir(self.data))
+
+    def test_free_space_estimate_includes_committed_wal(self):
+        writer = make_db(self.db, wal=True, rows=10, keep_open=True)
+        self.addCleanup(writer.close)
+        writer.executemany(
+            'INSERT INTO t (v) VALUES (?)', [('w' * 2000,)] * 3000)
+        writer.commit()
+        wal = os.path.getsize(self.db + '-wal')
+        main = os.path.getsize(self.db)
+        self.assertGreater(wal, 4 * main)  # WAL much larger than main file
+        margin = snap.FREE_SPACE_MARGIN_BYTES
+        group = plan_group(self.live)
+        # Enough for main + margin only: the old accounting would pass.
+        stager = self.stager(free_space=lambda _p: main + margin + 1)
         with self.assertRaises(SqliteSnapshotError):
+            stager.stage([group])
+        self.assertEqual([], os.listdir(self.data))
+        stager = self.stager(free_space=lambda _p: main + wal + margin + 1)
+        self.assertEqual(1, stager.stage([plan_group(self.live)])[0])
+        stager.cleanup()
+
+    def test_staged_copy_can_exceed_main_file_size(self):
+        writer = make_db(self.db, wal=True, rows=10, keep_open=True)
+        self.addCleanup(writer.close)
+        writer.executemany(
+            'INSERT INTO t (v) VALUES (?)', [('w' * 2000,)] * 3000)
+        writer.commit()
+        main = os.path.getsize(self.db)
+        wal = os.path.getsize(self.db + '-wal')
+        size = snapshot_database(self.db, os.path.join(self.data, 'x.sqlite'))
+        self.assertGreater(size, main)
+        self.assertLessEqual(size, main + wal)  # the estimate is sufficient
+
+    def test_cancellation_between_databases_stops_the_stage(self):
+        make_db(self.db)
+        make_db(os.path.join(self.live, 'Other.db'))
+        stager = self.stager(check_cancel=lambda: True)
+        with self.assertRaises(SqliteSnapshotError) as caught:
             stager.stage([plan_group(self.live)])
+        self.assertIn('cancelled', str(caught.exception))
+        stager.cleanup()
+        self.assertEqual([], os.listdir(self.data))
 
     def test_unsafe_cleanup_target_is_refused(self):
         stager = self.stager()
