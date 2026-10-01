@@ -364,3 +364,55 @@ busy timeout 10 s per attempt, 3 attempts, 1 s apart, 120 s total budget,
 free-space check, `wal_checkpoint(TRUNCATE)` + `quick_check` on the staged
 copy (WAL header flag preserved; no sidecars left). Tests:
 `tests/test_sqlite_snapshot.py`. Needs live-device acceptance (§ report).
+
+## 13. Disposable-Mac live acceptance (2026-10-01; no real device touched)
+
+Harness: `tools/kodi-test`, project-local `.kodi-test/` profile only (real
+profile files unchanged, dated 2026-09-22). Kodi 21.1 macOS x86-64,
+Python 3.11.7, SQLite 3.39.4, `sqlite3.Connection.backup` present and
+working (including `mode=ro` URI, WAL source). Inventory: seven Kodi core
+DBs (`Addons33`, `Epg16`, `MyMusic83`, `MyVideos131`, `TV46`, `Textures13`,
+`ViewModes6`, all rollback-journal, 20 KiB-1.9 MiB) plus fixtures
+(WAL `wal_small.db`, rollback `rollback.db`, extension-less WAL `bigdb`
+growing 0.58 -> 2.2 GB) with an external writer committing continuously
+and PASSIVE-checkpointing every 8 s throughout.
+
+- **Backup under live writes**: all 10 SQLite files detected, snapshotted
+  and logged (INFO); archive verified; staging removed. Archives contain
+  no `-wal/-shm/-journal`; every archived DB opens, `quick_check` ok,
+  row ids contiguous and within [committed-before-start, committed-by-end]
+  (WAL data included). Non-SQLite `fake.db`/`settings.xml` stored as-is.
+- **Restore** into a fresh disposable profile: restored DBs byte-identical
+  to the archive, `quick_check` ok, rows present, no sidecars or staging
+  restored, Kodi restarted cleanly on that profile.
+- **Timings**: warm 2.14-2.23 GB DB: 12.4-14.5 s, whole stage ~13.6-15.5 s
+  (about 150 MB/s); 1.36 GB DB under heavy writer: 28 s. Peak staging
+  space = sum of staged files (no transient doubling); ZIP (incompressible
+  fixture) is built concurrently, ~2.2-2.3 GB.
+- **Failures** (all via the real backup path): corrupt SQLite header -> 3
+  bounded attempts ~1 s apart, backup fails; exclusive lock -> ~10.3 s per
+  attempt x 3, fails; user cancel -> stops without retry (even mid-copy).
+  In every case: failure dialog, no archive accepted, no
+  `sqlite-staging-*` left (removed before the dialog). A 22-byte empty
+  `xbmc_backup_temp.zip` remains after early failures — pre-existing
+  behavior, cleared at the next backup start.
+
+Defects found and fixed during acceptance (commits after `da2d382`):
+1. Progress callback ran for the final copy step; a copy longer than the
+   10 s busy timeout would have been reported as "busy". Deadline now
+   applies only to BUSY/LOCKED statuses.
+2. Idle WAL database with no sidecars cannot be opened `mode=ro`; added a
+   fallback to a plain connection for *open* failures only (live main file
+   byte-identical afterwards).
+3. Free-space estimate counted only the main file; now main + `-wal`
+   (a staged copy can exceed the main file; measured +8 MB over main with
+   a 42 MB WAL).
+4. 120 s total budget counted copy time across databases; now bounds only
+   cumulative *waiting* (failed attempts + retry delays).
+5. Locked DBs waited twice per attempt (probe + step); now once.
+6. Staging is released right after the copy loop (before verification and
+   upload) and before failure dialogs; snapshot logs raised to INFO,
+   failures to WARNING, with source/WAL sizes.
+
+Cancellation inside the single backup step is honored only when SQLite
+invokes the progress callback; between databases it is always checked.
