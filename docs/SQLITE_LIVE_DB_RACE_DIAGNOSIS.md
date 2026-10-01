@@ -5,6 +5,52 @@ release. Failure: `local archive verification failed: archive member size
 does not match manifest: <root>/addon_data/plugin.video.themoviedb.helper/database_07/itemqueries.db`
 (Shield, scheduled and manual; Example Room scheduled succeeded).
 
+## 0. Shield evidence (read-only adb, 2026-10-01 ~18:55 EDT)
+
+Pulled `kodi.log` (Kodi 21.2, Backup Pro 0.9.36, started 09-28) and
+`stat`ed the TMDb Helper `database_07` directory. Nothing was written to
+the device.
+
+- **The scheduled run did not fail on this file.** 05:00 scheduled
+  backup: planning, manifest and ZIP build completed, local ZIP
+  verification **passed**, then the SMB upload failed (`Create - Error(
+  Connection timed out )`, `SMBFile->Open ... Connection timed out`,
+  destination 192.0.2.10). That is the known destination/SMB
+  connectivity failure class, unrelated to the SQLite file.
+- **Only one run hit the size mismatch**: the 11:29 backup
+  (`20261001112914`, process T:9912; manual per the Eric report). Log
+  shows `Backup planned set IDs` 11:29:28 and `Local ZIP verification
+  failed ... itemqueries.db` 11:31:27 (the build/verify window).
+- **TMDb Helper was active mid-backup**: at 11:29:43 TMDb Helper
+  `play_player` started S03E04 playback (Red Light scrape, MDBList sync
+  also running at 11:28-11:29); Kodi began playing at 11:29:51.
+- **The file on disk is `ItemQueries.db`** (error path is casefolded by
+  the verifier). Header = `SQLite format 3\0`, bytes 18/19 = 2/2 =>
+  **WAL mode**. Sizes: main 413,696 B, `-wal` 815,792 B, `-shm` 32,768 B.
+- **Main-file mtime = 2026-10-01 11:29:55.05** — inside the backup
+  window, ~12 s after TMDb Helper playback began and long after the
+  plan. It has not changed since (next writes go to the WAL), i.e. the
+  main file was rewritten by a WAL checkpoint during the backup. Sibling
+  `MDbList.db` also changed at 11:29:41 mid-backup (no mismatch, by
+  luck of read order); `ItemDetails.db` (13.7 MB main + 16.8 MB WAL) is
+  at similar risk on every backup.
+- No later attempt appears in the log, so "subsequent manual failed on
+  the same file" is not separately observable: only one verification
+  failure exists. (`Backup plan:` is INFO and not in the log; sidecar
+  exclusion detail therefore not visible, but sidecars exist on disk and
+  are excluded by design.)
+
+**Conclusion**: confirmed to ~95% — a WAL-mode SQLite main database was
+checkpointed (size changed) between manifest hashing and ZIP read, driven
+by TMDb Helper activity at 11:29:43-55. Not a scheduler issue; the
+scheduled failure was an independent SMB timeout. The "persistent
+read-path" alternative below is effectively ruled out (mtime inside
+window). Still unprovable from logs: exact sizes A/B and which side of
+the manifest read the checkpoint fell on; diagnostics in §2 remain
+worthwhile. A passing raw backup of this DB would also be stale relative
+to its excluded `-wal` (committed rows only in the WAL are lost) — the
+snapshot design fixes both.
+
 ## 1. Exact current code path
 
 Scheduled (`scheduler.py:243/245`) and manual (`default.py:241`) both call
@@ -67,7 +113,7 @@ size, and plan stat is a third, irrelevant measurement.
   `put` both loop to EOF; a read error would raise (`Unable to write ZIP
   member`), not silently shorten. Low likelihood.
 
-**Confidence**: ~85% that the cause is a source file whose length changes
+**Confidence (before §0 evidence)**: ~85% that the cause is a source file whose length changes
 between manifest hashing and ZIP read; ~15% reserved for a persistent
 read-path discrepancy. Not provable from current logs (§2).
 
@@ -282,7 +328,7 @@ Pure-Python tests with real `sqlite3` files in temp dirs:
 13. Cleanup: staging removed on success, failure, cancel, revocation.
 14. Free-space check failure.
 
-## 10. Needed from Eric before implementation (read-only)
+## 10. Needed from Eric before implementation (read-only) — SATISFIED, see §0
 
 From the Shield `kodi.log` for both failed runs: the `Backup plan:` JSON
 line, the `Local ZIP verification failed:` line, and timestamps of each
