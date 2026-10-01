@@ -90,11 +90,16 @@ def _open_source(sqlite3, source, busy_timeout):
         # Opening is lazy; force the first read so open failures surface here.
         connection.execute('PRAGMA schema_version').fetchone()
         return connection
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as error:
         try:
             connection.close()
         except Exception:
             pass
+        # Only an open failure justifies the fallback. A busy/locked
+        # database already waited out the busy timeout once; retrying the
+        # open would double the wait for no benefit.
+        if 'unable to open' not in str(error).lower():
+            raise
     return sqlite3.connect(
         _source_uri(source, 'rw'), uri=True, timeout=busy_timeout)
 

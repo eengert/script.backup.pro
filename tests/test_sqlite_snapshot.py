@@ -292,6 +292,20 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(os.path.getsize(self.dst), size)
         self.assertEqual([], waits)  # succeeded first try, nothing waited
 
+    def test_locked_database_waits_one_busy_timeout_per_attempt(self):
+        import time
+        make_db(self.src, wal=False)
+        locker = sqlite3.connect(self.src, isolation_level=None)
+        self.addCleanup(locker.close)
+        locker.execute('BEGIN EXCLUSIVE')
+        started = time.monotonic()
+        with self.assertRaises(SqliteSnapshotError):
+            snapshot_database(
+                self.src, self.dst, busy_timeout=0.4, attempts=2,
+                retry_delay=0, sleep=lambda _s: None)
+        # Two attempts x one 0.4 s wait each (not two waits per attempt).
+        self.assertLess(time.monotonic() - started, 1.2)
+
     def test_retry_succeeds_when_lock_clears(self):
         make_db(self.src, wal=False)
         real = snap._snapshot_once
