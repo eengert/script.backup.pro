@@ -181,6 +181,22 @@ class SnapshotTests(unittest.TestCase):
         shutil.copyfile(self.dst, os.path.join(isolated, 'only.db'))
         self.assertEqual(50, count_rows(os.path.join(isolated, 'only.db')))
 
+    def test_idle_wal_database_without_sidecars_snapshots_fine(self):
+        # The normal idle state: every connection closed, no -wal/-shm.
+        # mode=ro cannot open this, so the source opener must fall back.
+        writer = make_db(self.src, wal=True, keep_open=True)
+        writer.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        writer.close()
+        for suffix in ('-wal', '-shm'):
+            if os.path.exists(self.src + suffix):
+                os.remove(self.src + suffix)
+        before = sha(self.src)
+        snapshot_database(self.src, self.dst, attempts=1)
+        for suffix in ('-wal', '-shm', '-journal'):
+            self.assertFalse(os.path.exists(self.dst + suffix))
+        self.assertEqual(before, sha(self.src))  # live main file untouched
+        self.assertEqual(50, count_rows(self.dst))
+
     def test_rollback_journal_database(self):
         make_db(self.src, wal=False)
         snapshot_database(self.src, self.dst)

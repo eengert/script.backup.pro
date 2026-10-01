@@ -62,9 +62,9 @@ def _load_sqlite3():
     return sqlite3
 
 
-def _source_uri(path):
+def _source_uri(path, mode='ro'):
     from urllib.parse import quote
-    return 'file:' + quote(os.path.abspath(path)) + '?mode=ro'
+    return 'file:' + quote(os.path.abspath(path)) + '?mode=' + mode
 
 
 def _remove_quietly(path):
@@ -72,6 +72,31 @@ def _remove_quietly(path):
         os.remove(path)
     except OSError:
         pass
+
+
+def _open_source(sqlite3, source, busy_timeout):
+    """Open the live database for reading without issuing any write.
+
+    Read-only is preferred (it never touches the live file). A WAL-mode
+    database with no -wal/-shm sidecars (the normal idle state once every
+    connection has closed) cannot be opened ``mode=ro`` because the shared
+    memory file cannot be created, so fall back to an ordinary connection:
+    SQLite then creates the sidecars as any reader would, and this module
+    still only reads through the backup API.
+    """
+    try:
+        connection = sqlite3.connect(
+            _source_uri(source), uri=True, timeout=busy_timeout)
+        # Opening is lazy; force the first read so open failures surface here.
+        connection.execute('PRAGMA schema_version').fetchone()
+        return connection
+    except sqlite3.OperationalError:
+        try:
+            connection.close()
+        except Exception:
+            pass
+    return sqlite3.connect(
+        _source_uri(source, 'rw'), uri=True, timeout=busy_timeout)
 
 
 def _snapshot_once(sqlite3, source, destination, busy_timeout, clock,
@@ -88,8 +113,7 @@ def _snapshot_once(sqlite3, source, destination, busy_timeout, clock,
         if status in (_SQLITE_BUSY, _SQLITE_LOCKED) and clock() > deadline:
             raise SqliteSnapshotError('database stayed busy or locked')
 
-    source_connection = sqlite3.connect(
-        _source_uri(source), uri=True, timeout=busy_timeout)
+    source_connection = _open_source(sqlite3, source, busy_timeout)
     try:
         target = sqlite3.connect(destination, timeout=busy_timeout)
         try:
