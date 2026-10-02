@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
+## Version 0.9.37
+
+### Fixed
+
+- Improved backup reliability for active Kodi and add-on SQLite databases:
+  live databases are snapshotted before archiving, including committed WAL
+  data in a consistent snapshot.
+- Improved archive verification diagnostics.
+
 ## Version 0.9.36
 
 ### Added
