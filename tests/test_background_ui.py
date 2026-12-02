@@ -171,11 +171,39 @@ class PolicyTests(PolicyFixture, unittest.TestCase):
                 dialog.ok.assert_called_once_with('BP', 'full result')
                 dialog.notification.assert_not_called()
 
-    def test_idle_transient_is_allowed_without_queueing(self):
+    def test_transients_are_log_only_in_every_playback_state(self):
+        for state, active in [('idle', False), ('playing', True), ('paused', True)]:
+            with self.subTest(state=state):
+                playing, present, notify, log = [mock.Mock() for _ in range(4)]
+                playing.return_value = active
+                policy = ui.BackgroundPresentation(
+                    playing=playing, present=present, notify=notify, log=log)
+                with mock.patch.object(ui.xbmcgui, 'Dialog', create=True) as dialog, \
+                        mock.patch.object(ui.utils, 'showNotification') as direct:
+                    policy.transient('starting')
+                    log.assert_called_once()
+                    self.assertEqual('starting', log.call_args.args[0])
+                    playing.assert_not_called()
+                    self.assertIsNone(policy._pending)
+                    policy.poll()
+                    notify.assert_not_called()
+                    present.assert_not_called()
+                    direct.assert_not_called()
+                    dialog.assert_not_called()
+
+    def test_idle_transient_then_video_has_no_toast_to_linger(self):
         self.policy.transient('starting')
-        self.assertEqual(['starting'], self.transients)
+        self.video = True
+        self.policy.transient('next run')
         self.policy.poll()
+        self.video = False
+        self.policy.poll()
+        self.now = 5
+        self.policy.poll()
+        self.assertEqual([], self.transients)
         self.assertEqual([], self.shown)
+        self.assertIsNone(self.policy._pending)
+        self.assertEqual(['starting', 'next run'], [x[0] for x in self.logs])
 
 
 class PlayerSignalTests(unittest.TestCase):
@@ -462,12 +490,30 @@ class SchedulerIntegrationTests(PolicyFixture, unittest.TestCase):
         self.assertIn(('backup', False), backup.events)
         self.assertIs(self.policy, ctor.call_args.kwargs['presentation'])
 
+    def test_next_run_notice_is_log_only(self):
+        s = self.scheduler()
+        s.next_run = 0
+        s.next_run_path = '/disposable/next_run.txt'
+        s.parseSchedule = lambda: '* * * * *'
+        utils = FakeUtils(setting_ints={'progress_mode': 1})
+        utils.getRegionalTimestamp = lambda *args: 'tomorrow'
+        with mock.patch.object(scheduler_module, 'utils', utils), \
+                mock.patch.object(scheduler_module, 'croniter') as cron, \
+                mock.patch.object(scheduler_module.xbmcvfs, 'File', create=True):
+            cron.return_value.get_next.return_value = 200.0
+            s.findNextRun(100.0)
+        self.assertEqual(200.0, s.next_run)
+        self.assertEqual([], self.transients)
+        self.assertEqual([], self.shown)
+        self.assertIsNone(self.policy._pending)
+        self.assertTrue(any('tomorrow' in x[0] for x in self.logs))
+
     def test_destination_warning_without_video_uses_an_immediate_notification(self):
         _, _, _, _, attempted = self.run_scheduled(FakeBackup(remote_configured=False))
         self.assertFalse(attempted)
-        self.assertEqual(['string:30053', 'string:30045'], self.transients)
+        self.assertEqual(['string:30045'], self.transients)
         self.policy.poll()
-        self.assertEqual(['string:30053', 'string:30045'], self.transients)
+        self.assertEqual(['string:30045'], self.transients)
         self.assertEqual([], self.shown)
 
     def test_destination_warning_during_video_is_one_deferred_notification(self):

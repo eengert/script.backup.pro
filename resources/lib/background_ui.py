@@ -72,11 +72,8 @@ class BackgroundPresentation:
             return self._ready() and self._ready()
 
     def transient(self, message):
-        """Starting/next-run notices are dropped, never replayed later."""
+        """Log ordinary scheduler notices without creating or queueing UI."""
         self.log(message, getattr(xbmc, 'LOGINFO', xbmc.LOGDEBUG))
-        with self._lock:
-            if self._pending is None and self.ready():
-                self.notify(message)
 
     def result(self, heading, message, priority=SUCCESS):
         """Queue final outcomes and show or defer non-final warnings."""

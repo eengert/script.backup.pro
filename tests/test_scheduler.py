@@ -185,11 +185,11 @@ class SchedulerBackgroundDeferralTests(SchedulerTestCase):
 
         self.assertNotIn('string:30053', fake_utils.notifications)
 
-    def test_non_silent_progress_mode_shows_start_notification(self):
+    def test_non_silent_progress_mode_also_suppresses_start_notification(self):
         _, fake_utils = self._run(
             pending=False, remote_configured=True, progress_mode=1)
 
-        self.assertIn('string:30053', fake_utils.notifications)
+        self.assertNotIn('string:30053', fake_utils.notifications)
 
     def test_unsafe_tvos_session_blocks_scheduled_backup(self):
         backup = FakeBackup(pending=False, remote_configured=True)
