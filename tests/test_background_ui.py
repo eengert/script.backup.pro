@@ -132,16 +132,25 @@ class PolicyTests(PolicyFixture, unittest.TestCase):
         self.assertEqual([], self.transients)
         self.assertEqual([('Backup Pro', 'done', 1)], self.shown)
 
-    def test_failure_wins_over_warning_and_success(self):
-        self.video = True
-        self.finish(2, 'warning')
-        self.finish(3, 'failed')
-        self.finish(1, 'succeeded later')
-        self.video = False
-        self.policy.poll()
-        self.now = 5
-        self.policy.poll()
-        self.assertEqual([('Backup Pro', 'failed', 3)], self.shown)
+    def test_failure_wins_and_produces_one_acknowledged_dialog(self):
+        self.policy.present = self.policy._present
+        dialog = mock.Mock()
+        with mock.patch.object(ui.xbmcgui, 'Dialog', return_value=dialog, create=True):
+            self.video = True
+            self.policy.transient('starting')
+            self.finish(2, 'warning')
+            self.finish(3, 'failed with complete details')
+            self.finish(1, 'succeeded later')
+            self.policy.poll()
+            dialog.ok.assert_not_called()
+            self.video = False
+            self.policy.poll()
+            self.now = 5
+            self.policy.poll()
+            self.policy.poll()
+        dialog.ok.assert_called_once_with('Backup Pro', 'failed with complete details')
+        dialog.notification.assert_not_called()
+        self.assertEqual([], self.transients)
 
     def test_latest_equal_priority_result_wins(self):
         self.finish(message='old success')
@@ -151,15 +160,15 @@ class PolicyTests(PolicyFixture, unittest.TestCase):
         self.assertEqual([], self.transients)
         self.assertEqual([('Backup Pro', 'latest success', 1)], self.shown)
 
-    def test_default_final_notification_is_nonmodal_and_silent(self):
-        dialog = mock.Mock()
-        with mock.patch.object(ui.xbmcgui, 'Dialog', return_value=dialog, create=True), \
-                mock.patch.object(ui.xbmcgui, 'NOTIFICATION_WARNING', 2, create=True), \
-                mock.patch.object(ui.xbmcgui, 'NOTIFICATION_ERROR', 3, create=True):
-            ui.BackgroundPresentation._present('BP', 'failed', 3)
-        dialog.ok.assert_not_called()
-        dialog.notification.assert_called_once_with(
-            'BP', 'failed', icon=3, time=8000, sound=False)
+    def test_default_final_results_use_acknowledged_dialog_not_notification(self):
+        for priority in [1, 2, 3]:
+            with self.subTest(priority=priority):
+                dialog = mock.Mock()
+                with mock.patch.object(
+                        ui.xbmcgui, 'Dialog', return_value=dialog, create=True):
+                    ui.BackgroundPresentation._present('BP', 'full result', priority)
+                dialog.ok.assert_called_once_with('BP', 'full result')
+                dialog.notification.assert_not_called()
 
     def test_idle_transient_is_allowed_without_queueing(self):
         self.policy.transient('starting')
@@ -301,6 +310,76 @@ class BackupIntegrationTests(PolicyFixture, unittest.TestCase):
         self.now = 5
         self.policy.poll()
         self.assertEqual([('30010', 'failed: write failed', 3)], self.shown)
+
+    def _assert_deferred_result_waits_for_acknowledgement(self, success):
+        self.policy.present = self.policy._present
+        self.video = True
+        backup = self.backup()
+        failure = 'write failed\nVerification mismatch: expected 1024, got 512'
+        if success:
+            backup._runBackup = lambda override: backup._finalizeBackup(
+                True, '/completed.zip', True)
+            expected = 'completed'
+        else:
+            backup._runBackup = mock.Mock(side_effect=RuntimeError(failure))
+            expected = 'failed: ' + failure
+        entered = threading.Event()
+        dismiss = threading.Event()
+        returned = threading.Event()
+        dialog = mock.Mock()
+
+        def acknowledged(*args):
+            entered.set()
+            if not dismiss.wait(2):
+                raise AssertionError('test did not dismiss the modal dialog')
+            return True
+
+        dialog.ok.side_effect = acknowledged
+        with mock.patch.object(ui.xbmcgui, 'Dialog', return_value=dialog, create=True):
+            # The operation, its recording and cleanup finish before any
+            # presentation, even though the real presenter is modal.
+            self.assertEqual(success, backup.backup(True))
+            backup._cleanupSqliteStage.assert_called_once()
+            backup._cleanupSkinStage.assert_called_once()
+            if success:
+                backup._recordLastBackup.assert_called_once_with('/completed.zip')
+            else:
+                self.assertEqual(failure, backup._failure_reason)
+                backup._discardActiveArtifact.assert_called_once()
+            self.policy.poll()
+            dialog.ok.assert_not_called()
+            self.video = False
+            self.policy.poll()
+            self.now = 4.999
+            self.policy.poll()
+            dialog.ok.assert_not_called()
+            self.now = 5
+
+            def present():
+                self.policy.poll()
+                returned.set()
+
+            thread = threading.Thread(target=present)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(returned.is_set())
+                dialog.ok.assert_called_once_with('30010', expected)
+                dialog.notification.assert_not_called()
+            finally:
+                dismiss.set()
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(returned.is_set())
+            self.policy.poll()
+            dialog.ok.assert_called_once_with('30010', expected)
+            dialog.notification.assert_not_called()
+
+    def test_deferred_success_is_acknowledged_after_grace(self):
+        self._assert_deferred_result_waits_for_acknowledgement(True)
+
+    def test_deferred_failure_is_acknowledged_with_complete_details(self):
+        self._assert_deferred_result_waits_for_acknowledgement(False)
 
     def test_early_temp_zip_failure_uses_background_policy(self):
         self.video = True

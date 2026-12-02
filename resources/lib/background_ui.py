@@ -45,13 +45,10 @@ class BackgroundPresentation:
 
     @staticmethod
     def _present(heading, message, priority):
-        # Background results must not block cleanup, scheduler advancement,
-        # or future playback behind an actively-dismissed modal dialog.
-        icon = (xbmcgui.NOTIFICATION_ERROR if priority == 3 else
-                xbmcgui.NOTIFICATION_WARNING if priority == 2 else
-                xbmcgui.NOTIFICATION_INFO)
-        xbmcgui.Dialog().notification(
-            heading, message, icon=icon, time=8000, sound=False)
+        # poll() has already applied the playback gate and final recheck.
+        # Keep the full result visible until acknowledged, as for manual
+        # backup results. Backup cleanup/advancement precede this poll.
+        xbmcgui.Dialog().ok(heading, message)
 
     def _ready(self):
         try:
