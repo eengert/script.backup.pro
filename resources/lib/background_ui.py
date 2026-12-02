@@ -1,7 +1,7 @@
 """Service-owned presentation for unsolicited Backup Pro UI.
 
-Backup execution never waits for presentation. Only one final outcome is
-retained in memory; the scheduler drains it independently of its enabled/
+Backup execution never waits for an acknowledged dialog. Only one deferred
+presentation is retained in memory; the scheduler drains it independently of its enabled/
 settings-guard state. Manual operations do not use this policy.
 """
 import threading
@@ -79,19 +79,26 @@ class BackgroundPresentation:
                 self.notify(message)
 
     def result(self, heading, message, priority=SUCCESS):
-        """Record immediately; presentation occurs only from poll()."""
+        """Queue final outcomes and show or defer non-final warnings."""
         self.log(message, xbmc.LOGWARNING if priority > self.SUCCESS
                  else getattr(xbmc, 'LOGINFO', xbmc.LOGDEBUG))
         with self._lock:
-            self._ready()
+            ready = self._ready()
             if self._pending is None or priority >= self._pending[2]:
-                self._pending = (heading, message, priority)
+                if priority == self.WARNING and ready and self._ready():
+                    self.notify(message)
+                    self._pending = None
+                else:
+                    self._pending = (heading, message, priority)
 
     def poll(self):
         with self._lock:
             if self.ready() and self._pending is not None:
                 heading, message, priority = self._pending
-                self.present(heading, message, priority)
+                if priority == self.WARNING:
+                    self.notify(message)
+                else:
+                    self.present(heading, message, priority)
                 self._pending = None
 
     def track(self, progress):

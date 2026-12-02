@@ -140,6 +140,7 @@ class PolicyTests(PolicyFixture, unittest.TestCase):
             self.policy.transient('starting')
             self.finish(2, 'warning')
             self.finish(3, 'failed with complete details')
+            self.finish(2, 'warning later')
             self.finish(1, 'succeeded later')
             self.policy.poll()
             dialog.ok.assert_not_called()
@@ -161,7 +162,7 @@ class PolicyTests(PolicyFixture, unittest.TestCase):
         self.assertEqual([('Backup Pro', 'latest success', 1)], self.shown)
 
     def test_default_final_results_use_acknowledged_dialog_not_notification(self):
-        for priority in [1, 2, 3]:
+        for priority in [ui.BackgroundPresentation.SUCCESS, ui.BackgroundPresentation.FAILURE]:
             with self.subTest(priority=priority):
                 dialog = mock.Mock()
                 with mock.patch.object(
@@ -420,7 +421,8 @@ class BackupIntegrationTests(PolicyFixture, unittest.TestCase):
         self.policy.poll()
         self.now = 5
         self.policy.poll()
-        self.assertEqual(2, self.shown[0][2])
+        self.assertEqual([], self.shown)
+        self.assertEqual(['30237'], self.transients)
 
 
 class SchedulerIntegrationTests(PolicyFixture, unittest.TestCase):
@@ -460,18 +462,34 @@ class SchedulerIntegrationTests(PolicyFixture, unittest.TestCase):
         self.assertIn(('backup', False), backup.events)
         self.assertIs(self.policy, ctor.call_args.kwargs['presentation'])
 
-    def test_destination_warning_during_video_is_one_deferred_outcome(self):
+    def test_destination_warning_without_video_uses_an_immediate_notification(self):
+        _, _, _, _, attempted = self.run_scheduled(FakeBackup(remote_configured=False))
+        self.assertFalse(attempted)
+        self.assertEqual(['string:30053', 'string:30045'], self.transients)
+        self.policy.poll()
+        self.assertEqual(['string:30053', 'string:30045'], self.transients)
+        self.assertEqual([], self.shown)
+
+    def test_destination_warning_during_video_is_one_deferred_notification(self):
+        # The same video signal stays true while playback is paused.
         self.video = True
         _, _, _, _, attempted = self.run_scheduled(FakeBackup(remote_configured=False))
         self.assertFalse(attempted)
         self.policy.transient('next run')
+        self.now = 10
+        self.policy.poll()
+        self.assertEqual([], self.transients)
         self.assertEqual([], self.shown)
         self.video = False
         self.policy.poll()
-        self.now = 5
+        self.now = 14.999
         self.policy.poll()
-        self.assertEqual([('string:30010', 'string:30045', 2)], self.shown)
         self.assertEqual([], self.transients)
+        self.now = 15
+        self.policy.poll()
+        self.policy.poll()
+        self.assertEqual(['string:30045'], self.transients)
+        self.assertEqual([], self.shown)
 
     def test_guard_recovery_warning_during_video_is_deferred(self):
         self.video = True
@@ -488,7 +506,8 @@ class SchedulerIntegrationTests(PolicyFixture, unittest.TestCase):
         self.policy.poll()
         self.now = 5
         self.policy.poll()
-        self.assertEqual([('string:30010', 'string:30237', 2)], self.shown)
+        self.assertEqual([], self.shown)
+        self.assertEqual(['string:30237'], self.transients)
 
     def test_background_dropbox_authorization_does_not_show_dialog_or_exit(self):
         authorizer = mock.Mock()
