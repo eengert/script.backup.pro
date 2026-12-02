@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
+## Version 0.9.38
+
+### Fixed
+
+- Scheduled/background Backup Pro UI no longer interrupts active or paused video playback.
+- Final scheduled success and failure dialogs are deferred until video playback has been inactive for about five seconds; important warnings retain notification behavior.
+- Ordinary scheduled-start and next-run notices are now log-only so they cannot linger over newly started video.
+
 ## Version 0.9.37
 
 ### Fixed
