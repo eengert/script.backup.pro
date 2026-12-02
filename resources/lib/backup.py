@@ -12,6 +12,7 @@ from . import utils as utils
 from datetime import datetime
 from . vfs import XBMCFileSystem, DropboxFileSystem, ZipFileSystem
 from . progressbar import BackupProgressBar
+from .background_ui import PlaybackAwareProgress, BackgroundPresentation
 from resources.lib.guisettings import GuiSettingsManager
 from resources.lib.extractor import ZipExtractor
 from resources.lib.archive import (
@@ -113,10 +114,11 @@ class XbmcBackup:
     skip_advanced = False   # if we should check for the existance of advancedsettings in the restore
 
     def __init__(self, settings_guard=None, operation_settings=None,
-                 recovered_from_live_update=False):
+                 recovered_from_live_update=False, presentation=None):
         # Program and scheduler pass their shared tvOS guard here. It remains
         # optional so restore/status and non-tvOS callers retain their current
         # behavior.
+        self.presentation = presentation
         self.settings_guard = settings_guard
         self.operation_settings = operation_settings
         # True only for a scheduled backup admitted through
@@ -205,7 +207,9 @@ class XbmcBackup:
             if self.operation_settings is not None:
                 credentials = (self.operation_settings.dropbox_key,
                                self.operation_settings.dropbox_secret)
-            self.remote_vfs = DropboxFileSystem("/", credentials=credentials)
+            self.remote_vfs = DropboxFileSystem(
+                "/", credentials=credentials,
+                interactive=getattr(self, 'presentation', None) is None)
 
         self.remote_base_path = self.remote_vfs.root_path
 
@@ -1143,7 +1147,10 @@ class XbmcBackup:
                 if(self.xbmc_vfs.exists(zip_path)):
                     if(not self.xbmc_vfs.rmfile(zip_path)):
                         # we had some kind of error deleting the old file
-                        xbmcgui.Dialog().ok(utils.getString(30010), '%s\n%s' % (utils.getString(30096), utils.getString(30097)))
+                        self._showBackupResult(
+                            '%s\n%s' % (utils.getString(30096),
+                                        utils.getString(30097)),
+                            BackgroundPresentation.FAILURE)
                         return False
 
                 # save the remote file system and use the zip vfs
@@ -1167,8 +1174,13 @@ class XbmcBackup:
         utils.log(utils.getString(30152) + ": " + self._setting('zip_temp_path'))
 
         # setup the progress bar
-        self.progressBar = BackupProgressBar(
-            progressOverride, progress_mode=self._setting_int('progress_mode'))
+        presentation = getattr(self, 'presentation', None)
+        if presentation is not None and mode == self.Backup:
+            self.progressBar = PlaybackAwareProgress(
+                presentation, self._setting_int('progress_mode'))
+        else:
+            self.progressBar = BackupProgressBar(
+                progressOverride, progress_mode=self._setting_int('progress_mode'))
         initial_message = utils.getString(30049) + "......"
         if mode == self.Restore:
             initial_message = restore_preparation_message(utils.getString)
@@ -1448,15 +1460,23 @@ class XbmcBackup:
                 return True
             utils.log('backup selection blocked: Kodi restart required',
                       xbmc.LOGWARNING)
-            utils.showNotification(utils.getString(30237))
+            self._backupWarning(utils.getString(30237))
             return False
         if not guard.allow_operation(action):
             utils.log('backup selection blocked: Kodi restart required',
                       xbmc.LOGWARNING)
-            utils.showNotification(utils.getString(30237))
+            self._backupWarning(utils.getString(30237))
             return False
         guard.log_operation_boundary(action)
         return True
+
+    def _backupWarning(self, message):
+        presentation = getattr(self, 'presentation', None)
+        if presentation is None:
+            utils.showNotification(message)
+        else:
+            presentation.result(utils.getString(30010), message,
+                                BackgroundPresentation.WARNING)
 
     def _skinRpc(self, method, **params):
         request = json.dumps({
@@ -1671,8 +1691,7 @@ class XbmcBackup:
             # dismisses success (_closeVFS() closes it again later, but
             # that is too late for what the user already saw on screen).
             self.progressBar.close()
-            xbmcgui.Dialog().ok(
-                utils.getString(30010), self._backupCompletionMessage())
+            self._showBackupResult(self._backupCompletionMessage())
             return True
         if artifact_path:
             if compressed:
@@ -1756,9 +1775,9 @@ class XbmcBackup:
             return None
 
     def _reportBackupFailure(self, reason=None):
-        """Show a persistent, actively-dismissed failure dialog instead
-        of a transient notification, so a failed backup can never be
-        mistaken for a partial success that was still saved. `reason`
+        """Record failure and route its UI through the operation's presenter.
+
+        Manual failures retain their actively-dismissed dialog. `reason`
         overrides any reason already recorded (e.g. from an exception
         caught higher up); per-file copy failures collected during this
         run (see _copyFiles()) are always included regardless."""
@@ -1767,8 +1786,17 @@ class XbmcBackup:
         # same rationale as _finalizeBackup's success path: the progress
         # dialog must be closed before this dialog shows, not left to be
         # closed later by _closeVFS().
-        self.progressBar.close()
-        xbmcgui.Dialog().ok(utils.getString(30010), self._backupFailureMessage())
+        if self.progressBar is not None:
+            self.progressBar.close()
+        self._showBackupResult(
+            self._backupFailureMessage(), BackgroundPresentation.FAILURE)
+
+    def _showBackupResult(self, message, priority=BackgroundPresentation.SUCCESS):
+        presentation = getattr(self, 'presentation', None)
+        if presentation is not None:
+            presentation.result(utils.getString(30010), message, priority)
+        else:
+            xbmcgui.Dialog().ok(utils.getString(30010), message)
 
     def _backupFailureMessage(self):
         parts = [utils.getString(30192)]

@@ -7,6 +7,8 @@ from . import utils as utils
 from resources.lib.croniter import croniter
 from resources.lib.backup import XbmcBackup
 from resources.lib.operation_settings import BackupOperationSettings
+from resources.lib.background_ui import BackgroundPresentation
+from resources.lib.vfs import DropboxAuthorizationError
 
 class BackupScheduler:
     monitor = None
@@ -16,8 +18,12 @@ class BackupScheduler:
     restore_point = None
 
     def __init__(self, settings_guard=None):
+        self.presentation = BackgroundPresentation()
+        self._resume_pending = False
         self.settings_guard = settings_guard
-        self.monitor = UpdateMonitor(update_method=self.settingsChanged)
+        self.monitor = UpdateMonitor(
+            update_method=self.settingsChanged,
+            playback_method=self.presentation.hide_progress)
         if (self.settings_guard is not None
                 and not self.settings_guard.initialize()):
             # Keep the service alive so its process-local guard remains
@@ -29,15 +35,9 @@ class BackupScheduler:
         self.enabled = utils.getSettingBool("enable_scheduler")
         self.next_run_path = xbmcvfs.translatePath(utils.data_dir()) + 'next_run.txt'
 
-        # check if a backup should be resumed
-        resumeRestore = self._resumeCheck()
-
-        if(resumeRestore):
-            restore = XbmcBackup()
-            restore.selectRestore(self.restore_point)
-            # skip the advanced settings check
-            restore.skipAdvanced()
-            restore.restore()
+        # A service-start resume prompt is unsolicited until the user
+        # explicitly chooses to resume. Preserve its marker during video.
+        self._resumeRestore()
 
         if(self.enabled):
 
@@ -84,6 +84,9 @@ class BackupScheduler:
 
         while(not self.monitor.abortRequested()):
 
+            # Presentation must drain even when scheduling is disabled or
+            # a settings guard blocks future operations.
+            self._presentation().poll()
             blocked_reason = None
             if (self.settings_guard is not None
                     and not self.settings_guard.poll()):
@@ -100,6 +103,10 @@ class BackupScheduler:
                 # self.enabled is left at its last known value, same as
                 # the safe path - only that one narrow recovery path is
                 # new here.
+
+            if (blocked_reason is None
+                    and getattr(self, '_resume_pending', False)):
+                self._resumeRestore()
 
             if(self.enabled):
                 # scheduler is still on
@@ -176,7 +183,7 @@ class BackupScheduler:
                         'for interactive use; scheduled recovery blocked '
                         '(reason=%s); will retry at the next eligible '
                         'opportunity' % reason, xbmc.LOGWARNING)
-                    utils.showNotification(utils.getString(30237))
+                    self._notice(utils.getString(30237), important=True)
                 elif reason != 'recovery_cooldown':
                     utils.log(
                         'scheduled backup blocked: Kodi restart required '
@@ -194,7 +201,7 @@ class BackupScheduler:
             if operation_settings is None:
                 utils.log('scheduled backup blocked: Kodi restart required',
                           xbmc.LOGWARNING)
-                utils.showNotification(utils.getString(30237))
+                self._notice(utils.getString(30237), important=True)
                 return False
         else:
             # Non-tvOS has no process guard, but still captures one immutable
@@ -203,11 +210,18 @@ class BackupScheduler:
 
         effective_progress_mode = operation_settings.progress_mode
         if(effective_progress_mode != 2):
-            utils.showNotification(utils.getString(30053))
+            self._notice(utils.getString(30053))
 
-        backup = XbmcBackup(
-            settings_guard=guard, operation_settings=operation_settings,
-            recovered_from_live_update=recovered_from_live_update)
+        try:
+            backup = XbmcBackup(
+                settings_guard=guard, operation_settings=operation_settings,
+                recovered_from_live_update=recovered_from_live_update,
+                presentation=self._presentation())
+        except DropboxAuthorizationError as error:
+            self._presentation().result(
+                utils.getString(30010), str(error),
+                BackgroundPresentation.FAILURE)
+            return False
         # background/scheduled execution must never open a recovery dialog
         # or switch skins; only log that interactive recovery is pending.
         backup.checkPendingSkinRestoreBackground()
@@ -228,21 +242,22 @@ class BackupScheduler:
                     utils.log(
                         'scheduled backup blocked: Kodi restart required',
                         xbmc.LOGWARNING)
-                    utils.showNotification(utils.getString(30237))
+                    self._notice(utils.getString(30237), important=True)
                     return False
             elif (guard is not None
                     and not guard.allow_operation('scheduler_backup_preplan')):
                 utils.log('scheduled backup blocked: Kodi restart required',
                           xbmc.LOGWARNING)
-                utils.showNotification(utils.getString(30237))
+                self._notice(utils.getString(30237), important=True)
                 return False
             if guard is not None:
                 guard.log_operation_boundary('scheduler_backup_preplan')
 
-            if(effective_progress_mode in [0, 1]):
-                backup.backup(True)
-            else:
-                backup.backup(False)
+            with self._presentation().watch_progress():
+                if(effective_progress_mode in [0, 1]):
+                    backup.backup(True)
+                else:
+                    backup.backup(False)
 
             # check if this is a "one-off"
             if(operation_settings.schedule_interval == 0):
@@ -252,7 +267,7 @@ class BackupScheduler:
 
             return True
         else:
-            utils.showNotification(utils.getString(30045))
+            self._notice(utils.getString(30045), important=True)
             return False
 
     def findNextRun(self, now):
@@ -274,7 +289,7 @@ class BackupScheduler:
 
             # only show when not in silent mode
             if(progress_mode != 2):
-                utils.showNotification(utils.getString(30081) + " " + utils.getRegionalTimestamp(datetime.fromtimestamp(self.next_run), ['dateshort', 'time']))
+                self._notice(utils.getString(30081) + " " + utils.getRegionalTimestamp(datetime.fromtimestamp(self.next_run), ['dateshort', 'time']))
 
     def settingsChanged(self):
         guard = getattr(self, 'settings_guard', None)
@@ -314,12 +329,42 @@ class BackupScheduler:
 
         return cron_exp
 
+    def _presentation(self):
+        # Lazy fallback also supports callers constructing the scheduler
+        # without __init__; all ordinary service paths share one instance.
+        if not hasattr(self, 'presentation'):
+            self.presentation = BackgroundPresentation()
+        return self.presentation
+
+    def _notice(self, message, important=False):
+        presentation = self._presentation()
+        if important:
+            presentation.result(utils.getString(30010), message,
+                                BackgroundPresentation.WARNING)
+        else:
+            presentation.transient(message)
+
+    def _resumeRestore(self):
+        if self._resumeCheck():
+            # From the explicit resume confirmation onward this is the
+            # existing user-approved interactive restore workflow.
+            restore = XbmcBackup()
+            restore.selectRestore(self.restore_point)
+            restore.skipAdvanced()
+            restore.restore()
+
     def _resumeCheck(self):
         shouldContinue = False
         if(xbmcvfs.exists(xbmcvfs.translatePath(utils.data_dir() + "resume.txt"))):
+            self._resume_pending = True
+            if not self._presentation().ready():
+                return False
             rFile = xbmcvfs.File(xbmcvfs.translatePath(utils.data_dir() + "resume.txt"), 'r')
             self.restore_point = rFile.read()
             rFile.close()
+            if not self._presentation().ready():
+                return False
+            self._resume_pending = False
             xbmcvfs.delete(xbmcvfs.translatePath(utils.data_dir() + "resume.txt"))
             shouldContinue = xbmcgui.Dialog().yesno(utils.getString(30042), "%s\n%s" % (utils.getString(30043), utils.getString(30044)))
 
@@ -332,6 +377,12 @@ class UpdateMonitor(xbmc.Monitor):
     def __init__(self, *args, **kwargs):
         xbmc.Monitor.__init__(self)
         self.update_method = kwargs['update_method']
+        self.playback_method = kwargs.get('playback_method')
 
     def onSettingsChanged(self):
         self.update_method()
+
+    def onNotification(self, sender, method, data):
+        if (method in ('Player.OnPlay', 'Player.OnAVStart', 'Player.OnPause',
+                       'Player.OnResume') and self.playback_method is not None):
+            self.playback_method()

@@ -50,6 +50,27 @@ if 'dateutil' not in sys.modules:
 from resources.lib import scheduler as scheduler_module  # noqa: E402
 
 
+class SchedulerTestCase(unittest.TestCase):
+    def setUp(self):
+        # Exercise scheduler dispatch against an idle player unless a test
+        # explicitly injects playback. Presentation drains on a service tick.
+        from resources.lib.background_ui import BackgroundPresentation
+        patcher = mock.patch.object(
+            scheduler_module, 'BackgroundPresentation', side_effect=lambda:
+            BackgroundPresentation(
+                playing=lambda: False,
+                log=lambda *args: None,
+                present=lambda heading, message, priority:
+                scheduler_module.utils.showNotification(message),
+                notify=lambda message:
+                scheduler_module.utils.showNotification(message)))
+        # Preserve severity constants on the patched factory.
+        factory = patcher.start()
+        factory.WARNING = BackgroundPresentation.WARNING
+        factory.FAILURE = BackgroundPresentation.FAILURE
+        self.addCleanup(patcher.stop)
+
+
 class FakeBackup:
     """Records only the methods doScheduledBackup() is allowed to call.
 
@@ -104,7 +125,7 @@ class FakeOperationSettings:
         self.schedule_interval = schedule_interval
 
 
-class SchedulerBackgroundDeferralTests(unittest.TestCase):
+class SchedulerBackgroundDeferralTests(SchedulerTestCase):
     def _run(self, pending, remote_configured, progress_mode=1,
               setting_ints=None):
         backup = FakeBackup(pending=pending, remote_configured=remote_configured)
@@ -119,6 +140,7 @@ class SchedulerBackgroundDeferralTests(unittest.TestCase):
                 return_value=FakeOperationSettings(progress_mode)), \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             scheduler.doScheduledBackup(progress_mode)
+            scheduler._presentation().poll()
 
         return backup, fake_utils
 
@@ -186,6 +208,7 @@ class SchedulerBackgroundDeferralTests(unittest.TestCase):
                 scheduler_module, 'XbmcBackup', return_value=backup) as ctor, \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             result = scheduler.doScheduledBackup(1)
+            scheduler._presentation().poll()
 
         self.assertFalse(result)
         ctor.assert_not_called()
@@ -207,6 +230,7 @@ class SchedulerBackgroundDeferralTests(unittest.TestCase):
                 scheduler_module, 'XbmcBackup', return_value=backup), \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             result = scheduler.doScheduledBackup(1)
+            scheduler._presentation().poll()
 
         self.assertFalse(result)
         self.assertEqual(
@@ -236,7 +260,8 @@ class SchedulerBackgroundDeferralTests(unittest.TestCase):
 
         ctor.assert_called_once_with(
             settings_guard=guard, operation_settings=snapshot,
-            recovered_from_live_update=False)
+            recovered_from_live_update=False,
+            presentation=scheduler.presentation)
 
 
 class FakeMonitor:
@@ -251,7 +276,7 @@ class FakeMonitor:
         return False
 
 
-class SchedulerLiveUpdateRecoveryDoScheduledBackupTests(unittest.TestCase):
+class SchedulerLiveUpdateRecoveryDoScheduledBackupTests(SchedulerTestCase):
     """doScheduledBackup()'s wiring of admit_scheduler_recovery_snapshot()."""
 
     def test_recovered_snapshot_runs_backup_and_returns_true(self):
@@ -270,11 +295,13 @@ class SchedulerLiveUpdateRecoveryDoScheduledBackupTests(unittest.TestCase):
                 scheduler_module, 'XbmcBackup', return_value=backup) as ctor, \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             result = scheduler.doScheduledBackup(1)
+            scheduler._presentation().poll()
 
         self.assertTrue(result)
         ctor.assert_called_once_with(
             settings_guard=guard, operation_settings=snapshot,
-            recovered_from_live_update=True)
+            recovered_from_live_update=True,
+            presentation=scheduler.presentation)
         guard.operation_revoked.assert_called_once_with(
             admitted_snapshot=True, recovered_from_live_update=True)
         guard.allow_operation.assert_called_once_with('scheduler_backup')
@@ -298,6 +325,7 @@ class SchedulerLiveUpdateRecoveryDoScheduledBackupTests(unittest.TestCase):
                 scheduler_module, 'XbmcBackup', return_value=backup) as ctor, \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             result = scheduler.doScheduledBackup(1)
+            scheduler._presentation().poll()
 
         self.assertFalse(result)
         ctor.assert_not_called()
@@ -319,6 +347,7 @@ class SchedulerLiveUpdateRecoveryDoScheduledBackupTests(unittest.TestCase):
                 scheduler_module, 'XbmcBackup', return_value=backup), \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             result = scheduler.doScheduledBackup(1)
+            scheduler._presentation().poll()
 
         self.assertFalse(result)
         self.assertEqual(0, fake_utils.notifications.count('string:30237'))
@@ -342,6 +371,7 @@ class SchedulerLiveUpdateRecoveryDoScheduledBackupTests(unittest.TestCase):
                 scheduler_module, 'XbmcBackup', return_value=backup), \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             result = scheduler.doScheduledBackup(1)
+            scheduler._presentation().poll()
 
         self.assertFalse(result)
         self.assertFalse(any(
@@ -366,11 +396,12 @@ class SchedulerLiveUpdateRecoveryDoScheduledBackupTests(unittest.TestCase):
                     return_value=FakeOperationSettings()), \
                 mock.patch.object(scheduler_module, 'utils', fake_utils):
             result = scheduler.doScheduledBackup(1)
+            scheduler._presentation().poll()
 
         self.assertFalse(result)
 
 
-class SchedulerStartLoopTests(unittest.TestCase):
+class SchedulerStartLoopTests(SchedulerTestCase):
     """start()'s live_update recovery gating - due status, cooldown, and
     never advancing the schedule on a blocked/failed recovery attempt."""
 
@@ -550,7 +581,7 @@ class RefusingDialog:
             'fresh profile (attempted: %s)' % name)
 
 
-class SchedulerInitTests(unittest.TestCase):
+class SchedulerInitTests(SchedulerTestCase):
     def test_init_shows_no_dialog_on_a_fresh_profile(self):
         # regression guard: __init__() used to unconditionally show a
         # one-time "Version 1.5.0 requires you to setup your file

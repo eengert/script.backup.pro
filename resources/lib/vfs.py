@@ -172,13 +172,17 @@ class ZipFileSystem(Vfs):
         return self.zip.infolist()
 
 
+class DropboxAuthorizationError(RuntimeError):
+    """Background destination needs manual authorization, with no UI here."""
+
+
 class DropboxFileSystem(Vfs):
     MAX_CHUNK = 50 * 1000 * 1000  # dropbox uses 150, reduced to 50 for small mem systems
     client = None
     APP_KEY = ''
     APP_SECRET = ''
 
-    def __init__(self, rootString, credentials=None):
+    def __init__(self, rootString, credentials=None, interactive=True):
         self.set_root(rootString)
 
         credentials = credentials or (None, None)
@@ -187,7 +191,10 @@ class DropboxFileSystem(Vfs):
         if(authorizer.isAuthorized()):
             self.client = authorizer.getClient()
         else:
-            # tell the user to go back and run the authorizer
+            # Scheduled construction must not show UI or exit the service.
+            if not interactive:
+                raise DropboxAuthorizationError(utils.getString(30105))
+            # Manual authorization behavior is unchanged.
             xbmcgui.Dialog().ok(utils.getString(30010), utils.getString(30105))
             sys.exit()
 
